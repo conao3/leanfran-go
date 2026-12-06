@@ -3,42 +3,98 @@ package leanfrantest
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
+	"os"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/conao3/leanfran-go"
+	"github.com/conao3/leanfran-go/internal/block"
+	"github.com/conao3/leanfran-go/rt"
 	"github.com/conao3/leanfran-go/schema"
 )
 
 type Model struct {
 	Name     string
+	Spec     string
 	Function any
+	Params   []string
 	Requires any
 	Refines  any
+	Order    []string
 	Ensures  map[string]any
+	Names    map[string]string
 }
 
+const (
+	maxRuns = math.MaxInt32
+	maxSeed = math.MaxInt64
+)
+
 type settings struct {
-	runs int
-	seed uint64
+	runs *int
+	seed *uint64
 }
 
 type Option func(*settings)
 
-func Runs(n int) Option    { return func(s *settings) { s.runs = n } }
-func Seed(n uint64) Option { return func(s *settings) { s.seed = n } }
+func Runs(n int) Option    { return func(s *settings) { s.runs = &n } }
+func Seed(n uint64) Option { return func(s *settings) { s.seed = &n } }
+
+func outOfRange(name string, least, most uint64, got any) error {
+	return fmt.Errorf("leanfran: %s must be a decimal number between %d and %d (got %v)", name, least, most, got)
+}
+
+func environment(name string, fallback, least, most uint64) (uint64, error) {
+	text := os.Getenv(name)
+	if text == "" {
+		return fallback, nil
+	}
+	n, err := strconv.ParseUint(text, 10, 64)
+	if err != nil || n < least || n > most {
+		return 0, outOfRange(name, least, most, strconv.Quote(text))
+	}
+	return n, nil
+}
+
+func (s settings) values() (int, uint64, error) {
+	var runs, seed uint64
+	var err error
+	if s.runs == nil {
+		if runs, err = environment("LEANFRAN_RUNS", 200, 1, maxRuns); err != nil {
+			return 0, 0, err
+		}
+	} else if *s.runs < 1 || *s.runs > maxRuns {
+		return 0, 0, outOfRange("Runs", 1, maxRuns, *s.runs)
+	} else {
+		runs = uint64(*s.runs)
+	}
+	if s.seed == nil {
+		if seed, err = environment("LEANFRAN_SEED", 1, 0, maxSeed); err != nil {
+			return 0, 0, err
+		}
+	} else if *s.seed > maxSeed {
+		return 0, 0, outOfRange("Seed", 0, maxSeed, *s.seed)
+	} else {
+		seed = *s.seed
+	}
+	return int(runs), seed, nil
+}
 
 func Check(t *testing.T, m Model, opts ...Option) {
 	t.Helper()
-	cfg := settings{runs: 200, seed: 1}
+	var cfg settings
 	for _, opt := range opts {
 		opt(&cfg)
 	}
-	if cfg.runs < 1 {
-		t.Fatalf("%s: runs must be positive", m.Name)
+	runs, seed, err := cfg.values()
+	if err != nil {
+		t.Fatal(err)
 	}
 	fn := reflect.ValueOf(m.Function)
 	if fn.Kind() != reflect.Func || fn.IsNil() || fn.Type().IsVariadic() {
@@ -47,52 +103,149 @@ func Check(t *testing.T, m Model, opts ...Option) {
 	if m.Refines == nil && len(m.Ensures) == 0 {
 		t.Fatalf("%s: model needs a refines or ensures function", m.Name)
 	}
-	names := make([]string, 0, len(m.Ensures))
-	for label := range m.Ensures {
-		names = append(names, label)
+	if err := m.checkOrder(); err != nil {
+		t.Fatal(err)
 	}
-	slices.Sort(names)
-	rng := rand.New(rand.NewPCG(cfg.seed, 0))
-	accepted := 0
+	if m.Spec != "" {
+		if err := block.Require(m.Spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if message := m.search(fn, runs, seed); message != "" {
+		t.Error(message)
+		return
+	}
+	t.Logf("%s: %d inputs passed (seed %d)", m.Name, runs, seed)
+}
+
+func (m Model) checkOrder() error {
+	order, labels := slices.Sorted(slices.Values(m.Order)), slices.Sorted(maps.Keys(m.Ensures))
+	if !slices.Equal(order, labels) {
+		return fmt.Errorf("%s: Order must list each label of Ensures once", m.Name)
+	}
+	return nil
+}
+
+func (m Model) search(fn reflect.Value, runs int, seed uint64) string {
+	rng := rand.New(rand.NewPCG(seed, 0))
+	accepted, rejected := 0, int64(0)
 	signature := fn.Type()
-	for trial := 0; trial/cfg.runs < 100 && accepted < cfg.runs; trial++ {
+	for trial := 0; accepted < runs; trial++ {
+		values := sampler{rng: rng, trial: trial, used: make(map[reflect.Type][]reflect.Value)}
+		if rejected > 100*int64(runs) {
+			return fmt.Sprintf("%s: only %d of %d inputs satisfied requires (seed %d)", m.Name, accepted, runs, seed)
+		}
 		input := make([]reflect.Value, signature.NumIn())
 		for i := range input {
-			v, err := sample(signature.In(i), rng, trial, 0)
+			v, err := values.sample(signature.In(i), 0)
 			if err != nil {
-				t.Fatalf("%s: argument %d: %v", m.Name, i+1, err)
+				return fmt.Sprintf("%s: argument %d: %v", m.Name, i+1, err)
 			}
 			input[i] = v
 		}
-		failure, discard := compare(m, fn, input, names)
+		failure, discard := compare(m, fn, input)
 		if discard {
+			rejected++
 			continue
 		}
-		if failure != "" {
-			t.Errorf("%s: %s (seed=%d, input=%#v)", m.Name, failure, cfg.seed, values(input))
-			return
+		if failure != nil {
+			input, failure = m.shrink(fn, input, failure)
+			return fmt.Sprintf("%s [%s]: %s (seed %d, run %d)\n  input: %s\n  %s",
+				m.Name, failure.label, failure.what, seed, accepted, arguments(m.Params, input), failure.detail)
 		}
 		accepted++
 	}
-	if accepted != cfg.runs {
-		t.Errorf("%s: requires accepted %d of %d requested inputs (seed=%d)", m.Name, accepted, cfg.runs, cfg.seed)
-	}
+	return ""
 }
 
-func values(args []reflect.Value) []any {
-	out := make([]any, len(args))
-	for i, arg := range args {
-		out[i] = arg.Interface()
+type failure struct {
+	label, what, detail string
+}
+
+func specFailed(label string, err error) *failure {
+	return &failure{label, "the spec failed", "error: " + err.Error()}
+}
+
+func (m Model) broken(label, result string) *failure {
+	name := m.Names[label]
+	if name == "" {
+		name = label
 	}
-	return out
+	return &failure{label, name + " does not hold", "result: " + result}
+}
+
+func arguments(names []string, args []reflect.Value) string {
+	out := make([]string, len(args))
+	for i, arg := range args {
+		out[i] = show(arg)
+		if len(names) == len(args) && names[i] != "_" {
+			out[i] = names[i] + "=" + out[i]
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+func results(args []reflect.Value) string {
+	if len(args) == 1 {
+		return show(args[0])
+	}
+	return "(" + arguments(nil, args) + ")"
+}
+
+func resultTypes(args []reflect.Value) string {
+	out := make([]string, len(args))
+	for i, arg := range args {
+		out[i] = arg.Type().String()
+	}
+	if len(out) == 1 {
+		return out[0]
+	}
+	return "(" + strings.Join(out, ", ") + ")"
+}
+
+func show(v reflect.Value) string {
+	if v.CanInterface() {
+		if named, ok := v.Interface().(interface{ LeanfranDesc() *schema.Desc }); ok && named.LeanfranDesc().Kind == "enum" {
+			var name string
+			data, err := json.Marshal(v.Interface())
+			if err == nil && json.Unmarshal(data, &name) == nil {
+				return name
+			}
+		}
+	}
+	switch v.Kind() {
+	case reflect.String:
+		return strconv.Quote(v.String())
+	case reflect.Slice:
+		out := make([]string, v.Len())
+		for i := range out {
+			out[i] = show(v.Index(i))
+		}
+		return "[" + strings.Join(out, ", ") + "]"
+	case reflect.Struct:
+		out := make([]string, v.NumField())
+		for i := range out {
+			out[i] = v.Type().Field(i).Name + "=" + show(v.Field(i))
+		}
+		return v.Type().Name() + "{" + strings.Join(out, ", ") + "}"
+	default:
+		return fmt.Sprint(v)
+	}
 }
 
 var errorType = reflect.TypeFor[error]()
 
 func invoke(callable any, args []reflect.Value) (result []reflect.Value, err error) {
 	f := reflect.ValueOf(callable)
-	if f.Kind() != reflect.Func || f.IsNil() || f.Type().NumIn() != len(args) || f.Type().IsVariadic() {
-		return nil, fmt.Errorf("oracle must be a non-variadic function taking %d values", len(args))
+	if f.Kind() != reflect.Func || f.IsNil() || f.Type().IsVariadic() {
+		return nil, fmt.Errorf("the spec must be a non-variadic function")
+	}
+	if n := f.Type().NumIn(); n != len(args) {
+		plural := "s"
+		if n == 1 {
+			plural = ""
+		}
+		return nil, fmt.Errorf("the spec takes %d argument%s, not %d", n, plural, len(args))
 	}
 	defer func() {
 		if e := recover(); e != nil {
@@ -104,7 +257,7 @@ func invoke(callable any, args []reflect.Value) (result []reflect.Value, err err
 		want := f.Type().In(i)
 		adapted, ok := adapt(arg, want)
 		if !ok {
-			return nil, fmt.Errorf("argument %d has type %s, oracle expects %s", i+1, arg.Type(), want)
+			return nil, fmt.Errorf("argument %d has type %s, the spec expects %s", i+1, arg.Type(), want)
 		}
 		in[i] = adapted
 	}
@@ -140,49 +293,62 @@ func adapt(v reflect.Value, want reflect.Type) (reflect.Value, bool) {
 	}
 }
 
+func specification(oracle any, inputs []reflect.Value) (result []reflect.Value, err error) {
+	rt.RaisingPanics(func() { result, err = invoke(oracle, inputs) })
+	return result, err
+}
+
 func predicate(oracle any, inputs []reflect.Value) (bool, error) {
-	out, err := invoke(oracle, inputs)
+	out, err := specification(oracle, inputs)
 	if err != nil {
 		return false, err
 	}
 	if len(out) != 1 || out[0].Kind() != reflect.Bool {
-		return false, fmt.Errorf("predicate must return bool or (bool, error)")
+		return false, fmt.Errorf("the predicate returns %s, not bool", resultTypes(out))
 	}
 	return out[0].Bool(), nil
 }
 
-func compare(m Model, fn reflect.Value, inputs []reflect.Value, labels []string) (string, bool) {
+func compare(m Model, fn reflect.Value, inputs []reflect.Value) (*failure, bool) {
 	if m.Requires != nil {
 		ok, err := predicate(m.Requires, inputs)
 		if err != nil {
 			if _, invalid := err.(*leanfran.ValidationError); invalid {
-				return "", true
+				return nil, true
 			}
-			return fmt.Sprintf("requires: %v", err), false
+			return specFailed("requires", err), false
 		}
 		if !ok {
-			return "", true
+			return nil, true
 		}
 	}
 	var expected []reflect.Value
 	if m.Refines != nil {
-		result, err := invoke(m.Refines, inputs)
+		result, err := specification(m.Refines, inputs)
 		if err != nil {
 			if _, invalid := err.(*leanfran.ValidationError); invalid {
-				return "", true
+				return nil, true
 			}
-			return fmt.Sprintf("refines oracle: %v", err), false
+			return specFailed("refines", err), false
 		}
 		expected = result
 	}
-	actual, err := invoke(fn.Interface(), inputs)
+	actual, err := invoke(fn.Interface(), cloneAll(inputs))
 	if err != nil {
-		return fmt.Sprintf("implementation: %v", err), false
+		got := "failed: " + err.Error()
+		if m.Refines != nil {
+			return &failure{"refines", "mismatch", "expected: " + results(expected) + ", got: " + got}, false
+		}
+		return m.broken(m.Order[0], got), false
 	}
 	if m.Refines != nil && !equalResults(actual, expected) {
-		return fmt.Sprintf("refines: got %#v, want %#v", values(actual), values(expected)), false
+		want, got := results(expected), results(actual)
+		if a, b := resultTypes(expected), resultTypes(actual); want == got && a != b {
+			want, got = want+" ("+a+")", got+" ("+b+")"
+		}
+		return &failure{"refines", "mismatch", "expected: " + want + ", got: " + got}, false
 	}
-	for _, label := range labels {
+	for _, label := range m.Order {
 		oracle := m.Ensures[label]
 		args := slices.Concat(inputs, actual)
 		if len(actual) > 1 {
@@ -199,13 +365,13 @@ func compare(m Model, fn reflect.Value, inputs []reflect.Value, labels []string)
 		}
 		ok, err := predicate(oracle, args)
 		if err != nil {
-			return fmt.Sprintf("%s oracle: %v", label, err), false
+			return specFailed(label, err), false
 		}
 		if !ok {
-			return fmt.Sprintf("%s: false for result %#v", label, values(actual)), false
+			return m.broken(label, results(actual)), false
 		}
 	}
-	return "", false
+	return nil, false
 }
 
 func equalResults(actual, expected []reflect.Value) bool {
@@ -304,7 +470,38 @@ func equal(a, b reflect.Value) bool {
 	}
 }
 
-func sample(typ reflect.Type, rng *rand.Rand, trial, depth int) (reflect.Value, error) {
+type sampler struct {
+	rng   *rand.Rand
+	trial int
+	used  map[reflect.Type][]reflect.Value
+}
+
+const firstTrials = 6
+
+func (s *sampler) sample(typ reflect.Type, depth int) (reflect.Value, error) {
+	if s.trial < firstTrials {
+		return s.fresh(typ, depth)
+	}
+	if used := s.used[typ]; len(used) > 0 && s.rng.IntN(6) == 0 {
+		return clone(used[s.rng.IntN(len(used))]), nil
+	}
+	v, err := s.fresh(typ, depth)
+	s.used[typ] = append(s.used[typ], v)
+	return v, err
+}
+
+func edge[T any](s *sampler, edges []T, other func() T) T {
+	if s.trial < firstTrials {
+		return edges[s.trial]
+	}
+	if s.rng.IntN(4) == 0 {
+		return edges[s.rng.IntN(len(edges))]
+	}
+	return other()
+}
+
+func (s *sampler) fresh(typ reflect.Type, depth int) (reflect.Value, error) {
+	rng, trial := s.rng, s.trial
 	val := reflect.New(typ).Elem()
 	if named, ok := val.Interface().(interface{ LeanfranDesc() *schema.Desc }); ok {
 		if cases := named.LeanfranDesc().Cases; len(cases) > 0 {
@@ -322,65 +519,74 @@ func sample(typ reflect.Type, rng *rand.Rand, trial, depth int) (reflect.Value, 
 	switch typ.Kind() {
 	case reflect.Bool:
 		val.SetBool(trial%2 != 0)
-		if trial >= 6 {
+		if trial >= firstTrials {
 			val.SetBool(rng.Uint64()%2 != 0)
 		}
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		limit := int64(1) << (typ.Bits() - 1)
-		edges := [...]int64{0, 1, -1, -limit, limit - 1, 2}
-		n := rng.Int64N(33) - 16
-		if trial < len(edges) {
-			n = edges[trial]
-		} else if trial%2 == 0 {
-			shift := 64 - typ.Bits()
-			n = int64(rng.Uint64()<<shift) >> shift
+		edges := []int64{0, 1, -1, -limit, limit - 1, 2, -limit + 1, limit - 2}
+		for bits := 8; bits < typ.Bits(); bits *= 2 {
+			small := int64(1) << (bits - 1)
+			edges = append(edges, small-1, small, -small, -small-1, 2*small-1, 2*small)
 		}
-		val.SetInt(n)
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		limit := uint64(1) << typ.Bits()
-		edges := [...]uint64{0, 1, limit - 1, limit - 2, 2, 3}
-		n := rng.Uint64N(33)
-		if trial < len(edges) {
-			n = edges[trial]
-		} else if trial%2 == 0 {
-			n = rng.Uint64() & (limit - 1)
+		if typ.Bits() == 64 {
+			edges = append(edges, 1<<53-1, 1<<53, 1<<53+1, -1<<53-1)
 		}
-		val.SetUint(n)
-	case reflect.Float64:
-		edges := [...]float64{0, math.Copysign(0, -1), 1, -1, math.SmallestNonzeroFloat64, math.MaxFloat64}
-		f := rng.Float64()*32 - 16
-		if trial < len(edges) {
-			f = edges[trial]
-		} else if trial%2 == 0 {
-			f = math.Float64frombits(rng.Uint64())
-			if math.IsNaN(f) || math.IsInf(f, 0) {
-				f = 0
+		val.SetInt(edge(s, edges, func() int64 {
+			if trial%2 == 0 {
+				shift := 64 - typ.Bits()
+				return int64(rng.Uint64()<<shift) >> shift
 			}
+			return rng.Int64N(33) - 16
+		}))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		half := uint64(1) << (typ.Bits() - 1)
+		most := half - 1 + half
+		edges := []uint64{0, 1, most, most - 1, 2, 3, half, half - 1, uint64(typ.Bits()), uint64(typ.Bits()) - 1}
+		for bits := 8; bits < typ.Bits(); bits *= 2 {
+			edges = append(edges, 1<<bits-1, 1<<bits)
 		}
-		val.SetFloat(f)
+		if typ.Bits() == 64 {
+			edges = append(edges, 1<<53-1, 1<<53, 1<<53+1)
+		}
+		val.SetUint(edge(s, edges, func() uint64 {
+			if trial%2 == 0 {
+				return rng.Uint64() & most
+			}
+			return rng.Uint64N(33)
+		}))
+	case reflect.Float64:
+		edges := []float64{
+			0, math.Copysign(0, -1), 1, -1, math.SmallestNonzeroFloat64, math.MaxFloat64, math.NaN(), math.Inf(1), math.Inf(-1),
+			-math.SmallestNonzeroFloat64, -math.MaxFloat64, 0x1p-1022, 0.1, 0.5, 1 << 53, 1<<53 + 2, 1<<53 - 1, 1 << 63,
+		}
+		val.SetFloat(edge(s, edges, func() float64 {
+			if trial%2 == 0 {
+				return math.Float64frombits(rng.Uint64())
+			}
+			return rng.Float64()*32 - 16
+		}))
 	case reflect.String:
-		edges := [...]string{"", "a", "é", "\x00", "界", "🙂"}
-		if trial < len(edges) {
-			val.SetString(edges[trial])
-		} else {
+		edges := []string{"", "a", "é", "\x00", "界", "🙂"}
+		val.SetString(edge(s, edges, func() string {
 			chars := []rune("abcABC012é界🙂\x00")
 			out := make([]rune, rng.IntN(9))
 			for i := range out {
 				out[i] = chars[rng.IntN(len(chars))]
 			}
-			val.SetString(string(out))
-		}
+			return string(out)
+		}))
 	case reflect.Slice:
 		if depth >= 4 || trial == 0 {
 			return val, nil
 		}
 		length := 1
-		if trial >= 6 {
+		if trial >= firstTrials {
 			length = rng.IntN(9)
 		}
 		val.Set(reflect.MakeSlice(typ, length, length))
 		for i := range length {
-			v, err := sample(typ.Elem(), rng, trial, depth+1)
+			v, err := s.sample(typ.Elem(), depth+1)
 			if err != nil {
 				return reflect.Value{}, err
 			}
@@ -391,7 +597,7 @@ func sample(typ reflect.Type, rng *rand.Rand, trial, depth int) (reflect.Value, 
 			if !val.Field(i).CanSet() {
 				return reflect.Value{}, fmt.Errorf("inaccessible field %s.%s", typ, typ.Field(i).Name)
 			}
-			v, err := sample(typ.Field(i).Type, rng, trial, depth+1)
+			v, err := s.sample(typ.Field(i).Type, depth+1)
 			if err != nil {
 				return reflect.Value{}, err
 			}
